@@ -23,3 +23,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo check --target wasm32-unknown-unknown -p msync-wasm
 ```
+
+## License
+
+Copyright © 2026 **GLC Works**.
+
+This repository is dual-licensed:
+
+- **Open Source (`AGPL-3.0-only`):** Licensed under the [GNU Affero General Public License v3.0](./LICENSE). You are free to use, study, modify, and self-host `msync-core`, provided that any distributed or network-hosted modifications are also made available under the AGPL-3.0 license.
+- **Commercial License:** If you wish to use or embed `msync-core` in a proprietary/closed-source commercial product or service without the obligations of AGPL-3.0, please contact **GLC Works** (<https://glcode.id>) to obtain a separate commercial license.
+
