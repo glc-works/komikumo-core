@@ -2,6 +2,8 @@
 
 Cross-platform pure-Rust core for the **MSync** ecosystem (Android, HarmonyOS 2–4, HarmonyOS NEXT 5+, iOS, Desktop, and Browser).
 
+> **Why MSync?** The name **MSync** comes from its origin as an independent fork of [Mihon](https://github.com/mihonapp/mihon) built around zero-server multi-device **Sync**, while **M** also stands for **Manga, Manhwa, Manhua**, and comics unified across every screen.
+
 ## Workspace Crates
 
 - **`msync-protocol`**: Wire-compatible v1 Sync protocol (`DeviceHead`, `SyncOperation`, `TombstoneKind`, Gzip JSON codec) with backward-compatible optional `CanonicalWork` metadata fields.
