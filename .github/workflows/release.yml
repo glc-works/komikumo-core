@@ -166,5 +166,5 @@ jobs:
         run: |
           gh release create "$TAG_NAME" artifacts/* \
             --repo "${{ github.repository }}" \
-            --title "MSync Core $TAG_NAME" \
+            --title "Komikumo Core $TAG_NAME" \
             --generate-notes

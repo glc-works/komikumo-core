@@ -526,7 +526,7 @@ pub fn export_works_to_tachibk(
                 } else {
                     format!("/msync/{}", work.work_id)
                 },
-                source_name: Some("Local / MSync".to_string()),
+                source_name: Some("Local / Komikumo".to_string()),
             }]
         } else {
             work.source_bindings.clone()

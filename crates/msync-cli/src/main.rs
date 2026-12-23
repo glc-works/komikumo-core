@@ -127,7 +127,7 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
 
 fn print_usage() {
     eprintln!(
-        "MSync Desktop CLI v{}\n\
+        "Komikumo CLI v{}\n\
          Usage:\n  \
            msync compact <downloads-dir> [--delete-source]\n  \
            msync pair <downloads-dir> --works <works.json> [--out <paired.json>]\n  \
