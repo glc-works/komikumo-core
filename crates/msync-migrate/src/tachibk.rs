@@ -16,6 +16,7 @@ use thiserror::Error;
 
 const TRACKER_MYANIMELIST: i32 = 1;
 const TRACKER_ANILIST: i32 = 2;
+const TRACKER_KITSU: i32 = 3;
 const TRACKER_MANGAUPDATES: i32 = 7;
 
 #[derive(Debug, Error)]
@@ -243,6 +244,12 @@ pub fn import_tachibk(backup: &Backup, device_id: &str, now_ms: i64) -> TachibkI
             category_names: None,
             extension_store_url: None,
             extension_store_name: None,
+            track: None,
+            tracker_id: None,
+            portable_repo_url: None,
+            portable_repo_name: None,
+            portable_repo_signing_key: None,
+            portable_installed_plugins: None,
             target_manga: None,
             target_manga_meta: None,
             replace_old: None,
@@ -309,6 +316,7 @@ pub fn import_tachibk(backup: &Backup, device_id: &str, now_ms: i64) -> TachibkI
                 let provenance = if external_ids.anilist.is_some()
                     || external_ids.mal.is_some()
                     || external_ids.mangaupdates.is_some()
+                    || external_ids.kitsu.is_some()
                 {
                     PropertyProvenance::TrackerAnchor
                 } else {
@@ -342,13 +350,14 @@ pub fn import_tachibk(backup: &Backup, device_id: &str, now_ms: i64) -> TachibkI
                 mal: external_ids.mal,
                 mangaupdates: external_ids.mangaupdates.clone(),
                 mangadex: external_ids.mangadex.clone(),
-                kitsu: None,
+                kitsu: external_ids.kitsu,
             }),
             canonical_tags: if canonical_tags.is_empty() {
                 None
             } else {
                 Some(canonical_tags)
             },
+            fingerprint: None,
         };
         let manga_ref = SyncMangaRef::new(manga.source, manga.url.clone());
 
@@ -593,6 +602,7 @@ fn extract_external_ids(tracks: &[BackupTracking]) -> ExternalIds {
         match tr.sync_id {
             TRACKER_MYANIMELIST => ids.mal = Some(remote_id),
             TRACKER_ANILIST => ids.anilist = Some(remote_id),
+            TRACKER_KITSU => ids.kitsu = Some(remote_id),
             TRACKER_MANGAUPDATES => ids.mangaupdates = Some(remote_id.to_string()),
             _ => {}
         }

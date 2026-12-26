@@ -116,6 +116,8 @@ pub struct ExternalIds {
     pub mangaupdates: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mangadex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kitsu: Option<i64>,
 }
 
 impl ExternalIds {
@@ -124,6 +126,7 @@ impl ExternalIds {
             || (self.mal.is_some() && self.mal == other.mal)
             || (self.mangaupdates.is_some() && self.mangaupdates == other.mangaupdates)
             || (self.mangadex.is_some() && self.mangadex == other.mangadex)
+            || (self.kitsu.is_some() && self.kitsu == other.kitsu)
     }
 
     pub fn merge_from(&mut self, incoming: &Self) {
@@ -138,6 +141,9 @@ impl ExternalIds {
         }
         if self.mangadex.is_none() {
             self.mangadex = incoming.mangadex.clone();
+        }
+        if self.kitsu.is_none() {
+            self.kitsu = incoming.kitsu;
         }
     }
 }
@@ -339,10 +345,10 @@ impl WorkMatcher {
             .filter_map(|c| {
                 if c.is_alphanumeric() {
                     Some(c.to_lowercase().to_string())
-                } else if c.is_whitespace() {
-                    Some(" ".to_string())
-                } else {
+                } else if matches!(c, '\'' | '\u{2019}' | '`') {
                     None
+                } else {
+                    Some(" ".to_string())
                 }
             })
             .collect::<String>()
@@ -526,5 +532,38 @@ mod tests {
         assert!(matches!(split_event, WorkEvent::Split { .. }));
         assert_eq!(w1.source_bindings.len(), 1);
         assert!(split_work.source_bindings.contains(&b2));
+    }
+
+    #[test]
+    fn kitsu_anchor_auto_links_and_title_normalization_matches_clients() {
+        let mut work = CanonicalWork::new("One-Piece", PropertyProvenance::TrackerAnchor);
+        work.external_ids.kitsu = Some(38);
+        let existing = vec![work.clone()];
+
+        assert_eq!(
+            WorkMatcher::match_candidate(
+                &existing,
+                "Wan Pisu",
+                None,
+                &ExternalIds {
+                    kitsu: Some(38),
+                    ..Default::default()
+                },
+                None,
+            ),
+            MatchDecision::AutoLink {
+                work_id: work.work_id.clone()
+            }
+        );
+
+        assert_eq!(WorkMatcher::normalize_title("One-Piece"), "one piece");
+        assert_eq!(
+            WorkMatcher::normalize_title("Frieren: Beyond Journey's End"),
+            "frieren beyond journeys end"
+        );
+        assert_eq!(
+            WorkMatcher::normalize_title("JoJo\u{2019}s Bizarre Adventure"),
+            "jojos bizarre adventure"
+        );
     }
 }

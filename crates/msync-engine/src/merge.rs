@@ -480,6 +480,7 @@ mod tests {
                 work_id: None,
                 external_ids: None,
                 canonical_tags: None,
+                fingerprint: None,
             }),
             chapter: Some(SyncChapterMetadata {
                 url: "/c/1".into(),
@@ -510,6 +511,12 @@ mod tests {
             absorbed_work_id: None,
             split_work_id: None,
             split_title: None,
+            track: None,
+            tracker_id: None,
+            portable_repo_url: None,
+            portable_repo_name: None,
+            portable_repo_signing_key: None,
+            portable_installed_plugins: None,
         }
     }
 

@@ -295,6 +295,7 @@ mod tests {
                     mal: Some(121496),
                     mangaupdates: Some("151349".into()),
                     mangadex: Some("32d76d19-8a05-4db0-9fc2-e0b0648fe9d0".into()),
+                    kitsu: None,
                 },
             }],
         }
