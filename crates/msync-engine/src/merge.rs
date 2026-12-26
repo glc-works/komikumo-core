@@ -11,8 +11,12 @@ pub struct MangaState {
     pub meta: Option<SyncMangaMetadata>,
     pub favorite: bool,
     pub favorite_ts: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub favorite_device: String,
     pub categories: Vec<String>,
     pub categories_ts: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub categories_device: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -24,6 +28,8 @@ pub struct ChapterState {
     pub bookmark: bool,
     pub last_page_read: i32,
     pub updated_ts: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub updated_device: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -34,6 +40,19 @@ pub struct HistoryState {
     pub read_at_ms: i64,
     pub read_duration_ms: i64,
     pub updated_ts: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub updated_device: String,
+}
+
+/// Deterministic LWW comparator: higher timestamp wins; on identical timestamps, lexicographically
+/// higher `device_id` wins so peers converge identically regardless of sync pull order.
+fn should_replace_lww(
+    incoming_ts: i64,
+    incoming_device: &str,
+    existing_ts: i64,
+    existing_device: &str,
+) -> bool {
+    incoming_ts > existing_ts || (incoming_ts == existing_ts && incoming_device >= existing_device)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +100,12 @@ pub struct SyncSnapshotState {
 impl SyncSnapshotState {
     pub fn apply_operations(&mut self, ops: &[SyncOperation]) -> MergeReport {
         let mut sorted: Vec<&SyncOperation> = ops.iter().collect();
-        sorted.sort_by_key(|op| (op.timestamp, op.seq));
+        sorted.sort_by(|a, b| {
+            a.timestamp
+                .cmp(&b.timestamp)
+                .then_with(|| a.device_id.cmp(&b.device_id))
+                .then_with(|| a.seq.cmp(&b.seq))
+        });
 
         let mut report = MergeReport::default();
         for op in sorted {
@@ -123,15 +147,23 @@ impl SyncSnapshotState {
                     meta: op.manga_meta.clone(),
                     favorite: false,
                     favorite_ts: -1,
+                    favorite_device: String::new(),
                     categories: Vec::new(),
                     categories_ts: -1,
+                    categories_device: String::new(),
                 });
-                if op.timestamp < entry.favorite_ts {
+                if !should_replace_lww(
+                    op.timestamp,
+                    &op.device_id,
+                    entry.favorite_ts,
+                    &entry.favorite_device,
+                ) {
                     report.skipped_stale += 1;
                     return;
                 }
                 entry.favorite = fav;
                 entry.favorite_ts = op.timestamp;
+                entry.favorite_device = op.device_id.clone();
                 if op.manga_meta.is_some() {
                     entry.meta = op.manga_meta.clone();
                 }
@@ -148,15 +180,23 @@ impl SyncSnapshotState {
                     meta: op.manga_meta.clone(),
                     favorite: false,
                     favorite_ts: -1,
+                    favorite_device: String::new(),
                     categories: Vec::new(),
                     categories_ts: -1,
+                    categories_device: String::new(),
                 });
-                if op.timestamp < entry.categories_ts {
+                if !should_replace_lww(
+                    op.timestamp,
+                    &op.device_id,
+                    entry.categories_ts,
+                    &entry.categories_device,
+                ) {
                     report.skipped_stale += 1;
                     return;
                 }
                 entry.categories = op.category_names.clone().unwrap_or_default();
                 entry.categories_ts = op.timestamp;
+                entry.categories_device = op.device_id.clone();
                 report.applied += 1;
             }
             SyncOpType::ChapterProgress => {
@@ -165,7 +205,12 @@ impl SyncSnapshotState {
                 };
                 let ch_key = format!("{}|{}", manga.key(), chapter.url);
                 if let Some(existing) = self.chapters.get(&ch_key) {
-                    if op.timestamp < existing.updated_ts {
+                    if !should_replace_lww(
+                        op.timestamp,
+                        &op.device_id,
+                        existing.updated_ts,
+                        &existing.updated_device,
+                    ) {
                         report.skipped_stale += 1;
                         return;
                     }
@@ -179,6 +224,7 @@ impl SyncSnapshotState {
                         bookmark: op.bookmark.unwrap_or(false),
                         last_page_read: op.last_page_read.unwrap_or(0),
                         updated_ts: op.timestamp,
+                        updated_device: op.device_id.clone(),
                     },
                 );
                 report.applied += 1;
@@ -197,7 +243,12 @@ impl SyncSnapshotState {
                     return;
                 }
                 if let Some(existing) = self.history.get(&ch_key) {
-                    if op.timestamp < existing.updated_ts {
+                    if !should_replace_lww(
+                        op.timestamp,
+                        &op.device_id,
+                        existing.updated_ts,
+                        &existing.updated_device,
+                    ) {
                         report.skipped_stale += 1;
                         return;
                     }
@@ -210,6 +261,7 @@ impl SyncSnapshotState {
                         read_at_ms: op.read_at_ms.unwrap_or(op.timestamp),
                         read_duration_ms: op.read_duration_ms.unwrap_or(0),
                         updated_ts: op.timestamp,
+                        updated_device: op.device_id.clone(),
                     },
                 );
                 report.applied += 1;
@@ -611,5 +663,34 @@ mod tests {
         let rep = state.apply_operations(&[stale_merge]);
         assert_eq!(rep.skipped_stale, 1);
         assert!(!state.work_merges.contains_key("msw_b"));
+    }
+
+    #[test]
+    fn identical_timestamp_conflicts_converge_deterministically_across_pull_orders() {
+        let mut op_a = mk_op("op-a", 5_000, SyncOpType::ChapterProgress);
+        op_a.device_id = "dev-alpha".into();
+        op_a.last_page_read = Some(12);
+        op_a.read = Some(false);
+
+        let mut op_z = mk_op("op-z", 5_000, SyncOpType::ChapterProgress);
+        op_z.device_id = "dev-zeta".into();
+        op_z.last_page_read = Some(27);
+        op_z.read = Some(true);
+
+        // Device 1 applies op_a first, then pulls op_z in a separate sync cycle
+        let mut peer1 = SyncSnapshotState::default();
+        peer1.apply_operations(std::slice::from_ref(&op_a));
+        peer1.apply_operations(std::slice::from_ref(&op_z));
+
+        // Device 2 applies op_z first, then pulls op_a in a separate sync cycle
+        let mut peer2 = SyncSnapshotState::default();
+        peer2.apply_operations(std::slice::from_ref(&op_z));
+        let rep = peer2.apply_operations(std::slice::from_ref(&op_a));
+        assert_eq!(rep.skipped_stale, 1);
+
+        // Both peers converge identically to lexicographically higher device_id ("dev-zeta")
+        assert_eq!(peer1.chapters, peer2.chapters);
+        assert_eq!(peer1.chapters["1|/m/1|/c/1"].last_page_read, 27);
+        assert!(peer1.chapters["1|/m/1|/c/1"].read);
     }
 }
