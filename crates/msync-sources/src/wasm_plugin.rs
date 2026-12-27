@@ -486,6 +486,7 @@ mod tests {
             is_nsfw: false,
             allowed_hosts: vec!["api.example.org".into(), "cdn.example.org".into()],
             max_requests_per_minute: 30,
+            icon_url: None,
         }
     }
 

@@ -28,6 +28,8 @@ pub struct PluginRepoEntry {
     pub kind: SourcePluginKind,
     pub plugin_url: String,
     pub sha256_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,7 +150,7 @@ pub fn verify_signed_repo_index(
         })?;
 
     let mut filtered_plugins = Vec::new();
-    for entry in index.plugins {
+    for mut entry in index.plugins {
         if entry.manifest.abi_version != PLUGIN_ABI_VERSION {
             continue;
         }
@@ -165,6 +167,16 @@ pub fn verify_signed_repo_index(
             )));
         }
         validate_sandboxed_url(&entry.plugin_url, repo_allowed_hosts)?;
+        entry.manifest.icon_url = entry
+            .manifest
+            .icon_url
+            .as_deref()
+            .and_then(|raw| crate::validate_public_https_url(raw).ok().map(|(u, _)| u));
+        entry.icon_url = entry
+            .icon_url
+            .as_deref()
+            .and_then(|raw| crate::validate_public_https_url(raw).ok().map(|(u, _)| u))
+            .or_else(|| entry.manifest.icon_url.clone());
         if entry.manifest.is_nsfw && nsfw_policy == NsfwPolicy::Block {
             continue;
         }

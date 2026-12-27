@@ -221,8 +221,9 @@ pub(super) fn extract_aix(aix_bytes: &[u8]) -> Result<ExtractedAix, SourceError>
                 "Unsafe path in .aix archive: {name}"
             )));
         }
-        match name.as_str() {
-            "Payload/source.json" | "source.json" => {
+        let lower = name.to_ascii_lowercase();
+        match lower.as_str() {
+            "payload/source.json" | "source.json" => {
                 let mut buf = String::new();
                 entry
                     .take(256 * 1024)
@@ -230,7 +231,7 @@ pub(super) fn extract_aix(aix_bytes: &[u8]) -> Result<ExtractedAix, SourceError>
                     .map_err(|e| SourceError::InvalidManifest(format!("Bad source.json: {e}")))?;
                 source_json_str = Some(buf);
             }
-            "Payload/main.wasm" | "main.wasm" => {
+            "payload/main.wasm" | "main.wasm" => {
                 if entry.size() as usize > AIDOKU_MAX_WASM_BYTES {
                     return Err(SourceError::InvalidManifest(format!(
                         "main.wasm exceeds {} byte cap",
@@ -249,14 +250,14 @@ pub(super) fn extract_aix(aix_bytes: &[u8]) -> Result<ExtractedAix, SourceError>
                 }
                 wasm_bytes = Some(buf);
             }
-            "Payload/icon.png" | "icon.png" => {
+            "payload/icon.png" | "icon.png" => {
                 let mut buf = Vec::new();
                 let _ = entry.take(1024 * 1024).read_to_end(&mut buf);
                 if !buf.is_empty() {
                     icon_png = Some(buf);
                 }
             }
-            "Payload/settings.json" | "settings.json" => {
+            "payload/settings.json" | "settings.json" => {
                 let mut buf = String::new();
                 if entry.take(512 * 1024).read_to_string(&mut buf).is_ok() {
                     settings_json_str = Some(buf);
@@ -407,4 +408,35 @@ pub fn inspect_aidoku_aix(aix_bytes: &[u8]) -> Result<AidokuAixInfo, SourceError
         has_home,
         icon_png_base64: extracted.icon_png.map(|b| BASE64.encode(b)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn extract_aix_reads_uppercase_payload_icon_png() {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("Payload/source.json", opts).unwrap();
+            zip.write_all(
+                br#"{"info":{"id":"en.demo","name":"Demo","version":1,"url":"https://demo.example.org","languages":["en"]}}"#,
+            )
+            .unwrap();
+            zip.start_file("Payload/main.wasm", opts).unwrap();
+            zip.write_all(b"\0asm\x01\0\0\0").unwrap();
+            zip.start_file("Payload/Icon.png", opts).unwrap();
+            zip.write_all(b"\x89PNG\r\n\x1a\nDEMOICON").unwrap();
+            zip.finish().unwrap();
+        }
+        let extracted = extract_aix(&cursor.into_inner()).unwrap();
+        assert_eq!(
+            extracted.icon_png.as_deref(),
+            Some(&b"\x89PNG\r\n\x1a\nDEMOICON"[..])
+        );
+    }
 }

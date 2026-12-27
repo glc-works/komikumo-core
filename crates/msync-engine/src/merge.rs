@@ -138,7 +138,10 @@ impl SyncSnapshotState {
                 let Some(ref manga) = op.manga else { return };
                 let key = manga.key();
                 let fav = op.favorite.unwrap_or(true);
-                if fav && self.is_tombstoned(TombstoneKind::MangaUnfavorite, &key, op.timestamp) {
+                if fav
+                    && (self.is_tombstoned(TombstoneKind::MangaUnfavorite, &key, op.timestamp)
+                        || self.is_tombstoned(TombstoneKind::MangaMigratedFrom, &key, op.timestamp))
+                {
                     report.skipped_tombstoned += 1;
                     return;
                 }
@@ -438,9 +441,97 @@ impl SyncSnapshotState {
                 }
                 report.applied += 1;
             }
+            SyncOpType::MangaMigrated => {
+                let (Some(ref old_manga), Some(ref target_manga)) = (&op.manga, &op.target_manga)
+                else {
+                    return;
+                };
+                let old_key = old_manga.key();
+                let target_key = target_manga.key();
+                self.record_tombstone(TombstoneKind::MangaMigratedFrom, &old_key, op.timestamp);
+                self.record_tombstone(TombstoneKind::MangaUnfavorite, &old_key, op.timestamp);
+
+                let (inherited_meta, inherited_categories) = {
+                    let old_entry =
+                        self.manga
+                            .entry(old_key.clone())
+                            .or_insert_with(|| MangaState {
+                                manga: old_manga.clone(),
+                                meta: op.manga_meta.clone(),
+                                favorite: false,
+                                favorite_ts: -1,
+                                favorite_device: String::new(),
+                                categories: Vec::new(),
+                                categories_ts: -1,
+                                categories_device: String::new(),
+                            });
+                    if should_replace_lww(
+                        op.timestamp,
+                        &op.device_id,
+                        old_entry.favorite_ts,
+                        &old_entry.favorite_device,
+                    ) {
+                        old_entry.favorite = false;
+                        old_entry.favorite_ts = op.timestamp;
+                        old_entry.favorite_device = op.device_id.clone();
+                    }
+                    (old_entry.meta.clone(), old_entry.categories.clone())
+                };
+
+                if !self.is_tombstoned(TombstoneKind::MangaUnfavorite, &target_key, op.timestamp)
+                    && !self.is_tombstoned(
+                        TombstoneKind::MangaMigratedFrom,
+                        &target_key,
+                        op.timestamp,
+                    )
+                {
+                    let target_entry = self.manga.entry(target_key).or_insert_with(|| MangaState {
+                        manga: target_manga.clone(),
+                        meta: op.target_manga_meta.clone().or(inherited_meta.clone()),
+                        favorite: false,
+                        favorite_ts: -1,
+                        favorite_device: String::new(),
+                        categories: Vec::new(),
+                        categories_ts: -1,
+                        categories_device: String::new(),
+                    });
+                    if should_replace_lww(
+                        op.timestamp,
+                        &op.device_id,
+                        target_entry.favorite_ts,
+                        &target_entry.favorite_device,
+                    ) {
+                        target_entry.favorite = true;
+                        target_entry.favorite_ts = op.timestamp;
+                        target_entry.favorite_device = op.device_id.clone();
+                    }
+                    if op.target_manga_meta.is_some() {
+                        target_entry.meta = op.target_manga_meta.clone();
+                    } else if target_entry.meta.is_none() {
+                        target_entry.meta = inherited_meta;
+                    }
+                    let target_cats = op
+                        .category_names
+                        .clone()
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or(inherited_categories);
+                    if !target_cats.is_empty()
+                        && should_replace_lww(
+                            op.timestamp,
+                            &op.device_id,
+                            target_entry.categories_ts,
+                            &target_entry.categories_device,
+                        )
+                    {
+                        target_entry.categories = target_cats;
+                        target_entry.categories_ts = op.timestamp;
+                        target_entry.categories_device = op.device_id.clone();
+                    }
+                }
+                report.applied += 1;
+            }
             SyncOpType::ExtensionStoreUpsert
             | SyncOpType::ExtensionStoreDelete
-            | SyncOpType::MangaMigrated
             | SyncOpType::TrackUpsert
             | SyncOpType::TrackDelete
             | SyncOpType::PortableRepoUpsert
@@ -692,5 +783,36 @@ mod tests {
         assert_eq!(peer1.chapters, peer2.chapters);
         assert_eq!(peer1.chapters["1|/m/1|/c/1"].last_page_read, 27);
         assert!(peer1.chapters["1|/m/1|/c/1"].read);
+    }
+
+    #[test]
+    fn manga_migrated_unfavorites_old_and_favorites_target_without_resurrection() {
+        let mut state = SyncSnapshotState::default();
+
+        let mut fav_old = mk_op("op-fav", 1_000, SyncOpType::MangaFavorite);
+        fav_old.favorite = Some(true);
+        let mut cats_old = mk_op("op-cats", 1_001, SyncOpType::MangaCategories);
+        cats_old.category_names = Some(vec!["Action".into()]);
+        state.apply_operations(&[fav_old, cats_old]);
+        assert!(state.manga["1|/m/1"].favorite);
+
+        let mut migrate = mk_op("op-mig", 2_000, SyncOpType::MangaMigrated);
+        migrate.target_manga = Some(SyncMangaRef {
+            source: 2499283573021220255,
+            url: "/title/new-slug".into(),
+        });
+        state.apply_operations(&[migrate]);
+
+        assert!(!state.manga["1|/m/1"].favorite);
+        let target = &state.manga["2499283573021220255|/title/new-slug"];
+        assert!(target.favorite);
+        assert_eq!(target.categories, vec!["Action".to_string()]);
+
+        // Stale MANGA_FAVORITE(true) for the old source must be blocked by migration tombstone
+        let mut stale_old = mk_op("op-stale-old", 1_900, SyncOpType::MangaFavorite);
+        stale_old.favorite = Some(true);
+        let rep = state.apply_operations(&[stale_old]);
+        assert_eq!(rep.skipped_tombstoned, 1);
+        assert!(!state.manga["1|/m/1"].favorite);
     }
 }

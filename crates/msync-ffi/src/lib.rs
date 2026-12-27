@@ -1298,6 +1298,7 @@ mod tests {
                 is_nsfw: false,
                 allowed_hosts: vec!["demo.example.org".into()],
                 max_requests_per_minute: 30,
+                icon_url: Some("https://demo.example.org/icon.png".into()),
             },
             base_url: "https://demo.example.org".into(),
             search_url_template: "https://demo.example.org/search?q={query}&p={page}".into(),
@@ -1373,6 +1374,7 @@ mod tests {
                 kind: SourcePluginKind::DeclarativeHtml,
                 plugin_url: "https://repo.example.org/plugins/demo-html-en.msync-src.json".into(),
                 sha256_hex: digest,
+                icon_url: None,
             }],
         };
         let signed = sign_repo_index(&repo_index, &seed).unwrap();
@@ -1386,6 +1388,10 @@ mod tests {
         let verified_repo: serde_json::Value =
             serde_json::from_str(&verify_source_repo_index_json(&verify_repo_req)).unwrap();
         assert_eq!(verified_repo["ok"], true);
+        assert_eq!(
+            verified_repo["data"]["plugins"][0]["iconUrl"],
+            "https://demo.example.org/icon.png"
+        );
         assert_eq!(
             verified_repo["data"]["plugins"].as_array().unwrap().len(),
             1
