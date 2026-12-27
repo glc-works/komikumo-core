@@ -76,7 +76,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
@@ -91,10 +91,10 @@ jobs:
           test -f dist/uniffi/kotlin/uniffi/msync_uniffi/msync_uniffi.kt
           test -f dist/uniffi/swift/msync_uniffi.swift
           tar -C dist/uniffi -czf dist/msync-uniffi-bindings.tar.gz kotlin swift
-      - name: Cross-compile Android arm64-v8a & armeabi-v7a shared libraries
+      - name: Cross-compile Android arm64-v8a, armeabi-v7a & x86_64 shared libraries
         run: |
           mkdir -p dist/android-jniLibs
-          cargo ndk -t arm64-v8a -t armeabi-v7a -o dist/android-jniLibs build --release -p msync-uniffi -p msync-ffi
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o dist/android-jniLibs build --release -p msync-uniffi -p msync-ffi
           tar -C dist/android-jniLibs -czf dist/msync-android-jniLibs.tar.gz .
       - uses: actions/upload-artifact@v4
         with:
