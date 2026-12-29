@@ -84,6 +84,8 @@ pub struct SourcePluginManifest {
     pub allowed_hosts: Vec<String>,
     #[serde(default = "default_rpm")]
     pub max_requests_per_minute: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
 }
 
 fn default_abi_version() -> u32 {
@@ -166,7 +168,9 @@ fn is_private_ipv4(v4: std::net::Ipv4Addr) -> bool {
 }
 
 /// Validates an outbound plugin URL against HTTPS-only, SSRF/private-IP, and host allowlist rules.
-pub fn validate_sandboxed_url(url: &str, allowed_hosts: &[String]) -> Result<String, SourceError> {
+/// Validates that `url` uses HTTPS and does not target localhost or private/loopback IP ranges.
+/// Returns `(trimmed_url, normalized_host)` on success.
+pub fn validate_public_https_url(url: &str) -> Result<(String, String), SourceError> {
     let trimmed = url.trim();
     if trimmed.chars().any(|c| c.is_control()) || trimmed.contains('\\') {
         return Err(SourceError::HostNotAllowed {
@@ -223,6 +227,11 @@ pub fn validate_sandboxed_url(url: &str, allowed_hosts: &[String]) -> Result<Str
         }
     }
 
+    Ok((trimmed.to_string(), host))
+}
+
+pub fn validate_sandboxed_url(url: &str, allowed_hosts: &[String]) -> Result<String, SourceError> {
+    let (_trimmed, host) = validate_public_https_url(url)?;
     let allowed = allowed_hosts.iter().any(|pattern| {
         let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
         !p.is_empty() && (host == p || host.ends_with(&format!(".{p}")))
@@ -1136,6 +1145,7 @@ mod tests {
                     is_nsfw,
                     allowed_hosts: vec!["example-manga.org".into()],
                     max_requests_per_minute: rpm,
+                    icon_url: None,
                 },
                 search_url_template: "https://api.example-manga.org/search?q={query}&page={page}"
                     .into(),
@@ -1264,6 +1274,7 @@ mod tests {
                     "cdn.demo-reader.example".into(),
                 ],
                 max_requests_per_minute: 30,
+                icon_url: None,
             },
             base_url: "https://demo-reader.example".into(),
             search_url_template: "https://demo-reader.example/search?q={query}&p={page}".into(),
@@ -1460,10 +1471,12 @@ mod tests {
                         is_nsfw: false,
                         allowed_hosts: vec!["api.community.example".into()],
                         max_requests_per_minute: 30,
+                        icon_url: Some("https://api.community.example/icon.png".into()),
                     },
                     kind: SourcePluginKind::DeclarativeJson,
                     plugin_url: "https://repo.community.example/plugins/sfw.msync-src.json".into(),
                     sha256_hex: digest.clone(),
+                    icon_url: None,
                 },
                 PluginRepoEntry {
                     manifest: SourcePluginManifest {
@@ -1475,10 +1488,12 @@ mod tests {
                         is_nsfw: true,
                         allowed_hosts: vec!["nsfw.community.example".into()],
                         max_requests_per_minute: 30,
+                        icon_url: Some("http://127.0.0.1/bad-icon.png".into()),
                     },
                     kind: SourcePluginKind::DeclarativeHtml,
                     plugin_url: "https://repo.community.example/plugins/nsfw.msync-src.json".into(),
                     sha256_hex: digest.clone(),
+                    icon_url: None,
                 },
             ],
         };
@@ -1492,12 +1507,18 @@ mod tests {
                 .unwrap();
         assert_eq!(verified_safe.plugins.len(), 1);
         assert_eq!(verified_safe.plugins[0].manifest.plugin_id, "community.sfw");
+        assert_eq!(
+            verified_safe.plugins[0].icon_url.as_deref(),
+            Some("https://api.community.example/icon.png")
+        );
 
-        // Vault profile with NsfwPolicy::Allow sees both
+        // Vault profile with NsfwPolicy::Allow sees both; insecure/private icon URLs are stripped
         let verified_vault =
             verify_signed_repo_index(&signed, Some(&pub_hex), &repo_hosts, NsfwPolicy::Allow)
                 .unwrap();
         assert_eq!(verified_vault.plugins.len(), 2);
+        assert_eq!(verified_vault.plugins[1].icon_url, None);
+        assert_eq!(verified_vault.plugins[1].manifest.icon_url, None);
 
         // Tampered payload fails Ed25519 signature check
         let mut tampered = signed.clone();
@@ -1534,6 +1555,7 @@ mod tests {
                 is_nsfw: false,
                 allowed_hosts: vec!["themesia.example".into()],
                 max_requests_per_minute: 30,
+                icon_url: None,
             },
             base_url: "https://themesia.example".into(),
             search_url_template: "https://themesia.example/?s={query}&paged={page}".into(),
@@ -1618,6 +1640,7 @@ mod tests {
                 is_nsfw: false,
                 allowed_hosts: vec!["madara.example".into()],
                 max_requests_per_minute: 30,
+                icon_url: None,
             },
             base_url: "https://madara.example".into(),
             search_url_template: "https://madara.example/page/{page}/?s={query}&post_type=wp-manga"
@@ -1694,6 +1717,7 @@ mod tests {
                 is_nsfw: false,
                 allowed_hosts: vec!["hean.example".into()],
                 max_requests_per_minute: 30,
+                icon_url: None,
             },
             search_url_template: "https://api.hean.example/query?query_string={query}&page={page}"
                 .into(),

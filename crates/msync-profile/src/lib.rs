@@ -343,6 +343,242 @@ pub fn decrypt_sync_payload_mse2(secret: &str, envelope: &[u8]) -> Result<Vec<u8
         .map_err(|_| ProfileError::DecryptFailed)
 }
 
+const MSE3_MAGIC: &[u8; 4] = b"MSE3";
+const MSE3_KEY_ID_LEN: usize = 8;
+const MSE3_NONCE_LEN: usize = 12;
+
+/// Passphrase-wrapped vault Data Encryption Key (DEK) metadata for `MSE3`.
+///
+/// Storing a random 32-byte DEK wrapped by a PBKDF2-derived KEK enables:
+/// 1. Passphrase rotation by re-wrapping only this small descriptor (zero file re-encryption).
+/// 2. Unwrapping the DEK once per unlocked session so pulling 30+ delta files runs zero PBKDF2 loops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrappedVaultKey {
+    pub version: u8,
+    pub key_id_hex: String,
+    pub kdf: String,
+    pub iterations: u32,
+    pub salt_hex: String,
+    pub nonce_hex: String,
+    pub wrapped_dek_hex: String,
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_bytes(raw: &str) -> Result<Vec<u8>, ProfileError> {
+    let bytes = raw.trim().as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(ProfileError::DecryptFailed);
+    }
+    let hex_val = |c: u8| -> Result<u8, ProfileError> {
+        match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            b'A'..=b'F' => Ok(c - b'A' + 10),
+            _ => Err(ProfileError::DecryptFailed),
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.as_chunks::<2>().0 {
+        out.push((hex_val(chunk[0])? << 4) | hex_val(chunk[1])?);
+    }
+    Ok(out)
+}
+
+fn wrap_existing_dek(
+    passphrase: &str,
+    dek: &[u8; 32],
+    key_id: &[u8; MSE3_KEY_ID_LEN],
+) -> Result<WrappedVaultKey, ProfileError> {
+    use aes_gcm::aead::{Aead as GcmAead, KeyInit as GcmKeyInit, Payload};
+    use aes_gcm::{Aes256Gcm, Nonce};
+
+    if passphrase.is_empty() {
+        return Err(ProfileError::EncryptFailed);
+    }
+    let mut salt = [0u8; MSE2_SALT_LEN];
+    let mut nonce_bytes = [0u8; MSE3_NONCE_LEN];
+    OsRng.fill_bytes(&mut salt);
+    OsRng.fill_bytes(&mut nonce_bytes);
+
+    let mut kek = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(passphrase.as_bytes(), &salt, MSE2_PBKDF2_ITERS, &mut kek);
+    let cipher = Aes256Gcm::new((&kek).into());
+    wipe_bytes(&mut kek);
+
+    let wrapped = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: dek,
+                aad: key_id,
+            },
+        )
+        .map_err(|_| ProfileError::EncryptFailed)?;
+
+    Ok(WrappedVaultKey {
+        version: 3,
+        key_id_hex: encode_hex_lower(key_id),
+        kdf: "pbkdf2-hmac-sha256".to_string(),
+        iterations: MSE2_PBKDF2_ITERS,
+        salt_hex: encode_hex_lower(&salt),
+        nonce_hex: encode_hex_lower(&nonce_bytes),
+        wrapped_dek_hex: encode_hex_lower(&wrapped),
+    })
+}
+
+/// Generates a fresh random 32-byte vault DEK and returns `(dek, key_id, WrappedVaultKey)`.
+pub fn create_wrapped_dek(
+    passphrase: &str,
+) -> Result<([u8; 32], [u8; MSE3_KEY_ID_LEN], WrappedVaultKey), ProfileError> {
+    let mut dek = [0u8; 32];
+    let mut key_id = [0u8; MSE3_KEY_ID_LEN];
+    OsRng.fill_bytes(&mut dek);
+    OsRng.fill_bytes(&mut key_id);
+    let bundle = wrap_existing_dek(passphrase, &dek, &key_id)?;
+    Ok((dek, key_id, bundle))
+}
+
+/// Unwraps the 32-byte vault DEK using `passphrase` (one PBKDF2 derivation per unlocked session).
+pub fn unwrap_vault_dek(
+    passphrase: &str,
+    bundle: &WrappedVaultKey,
+) -> Result<([u8; 32], [u8; MSE3_KEY_ID_LEN]), ProfileError> {
+    use aes_gcm::aead::{Aead as GcmAead, KeyInit as GcmKeyInit, Payload};
+    use aes_gcm::{Aes256Gcm, Nonce};
+
+    if passphrase.is_empty() || bundle.version != 3 || bundle.iterations < 10_000 {
+        return Err(ProfileError::DecryptFailed);
+    }
+    let key_id_vec = decode_hex_bytes(&bundle.key_id_hex)?;
+    let salt = decode_hex_bytes(&bundle.salt_hex)?;
+    let nonce_vec = decode_hex_bytes(&bundle.nonce_hex)?;
+    let wrapped = decode_hex_bytes(&bundle.wrapped_dek_hex)?;
+    if key_id_vec.len() != MSE3_KEY_ID_LEN
+        || salt.len() != MSE2_SALT_LEN
+        || nonce_vec.len() != MSE3_NONCE_LEN
+    {
+        return Err(ProfileError::DecryptFailed);
+    }
+
+    let mut kek = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(passphrase.as_bytes(), &salt, bundle.iterations, &mut kek);
+    let cipher = Aes256Gcm::new((&kek).into());
+    wipe_bytes(&mut kek);
+
+    let plain = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_vec),
+            Payload {
+                msg: &wrapped,
+                aad: &key_id_vec,
+            },
+        )
+        .map_err(|_| ProfileError::DecryptFailed)?;
+    if plain.len() != 32 {
+        return Err(ProfileError::DecryptFailed);
+    }
+    let mut dek = [0u8; 32];
+    dek.copy_from_slice(&plain);
+    let mut key_id = [0u8; MSE3_KEY_ID_LEN];
+    key_id.copy_from_slice(&key_id_vec);
+    Ok((dek, key_id))
+}
+
+/// Rotates a vault's passphrase by re-wrapping the existing DEK with a fresh salt and nonce.
+/// Preserves `key_id` so all previously uploaded `MSE3` sync snapshots/deltas stay readable.
+pub fn rotate_wrapped_dek_passphrase(
+    old_passphrase: &str,
+    new_passphrase: &str,
+    bundle: &WrappedVaultKey,
+) -> Result<WrappedVaultKey, ProfileError> {
+    let (mut dek, key_id) = unwrap_vault_dek(old_passphrase, bundle)?;
+    let rotated = wrap_existing_dek(new_passphrase, &dek, &key_id);
+    wipe_bytes(&mut dek);
+    rotated
+}
+
+/// Extracts the 8-byte `key_id` header from an `MSE3` envelope, or `None` if not an `MSE3` payload.
+pub fn mse3_envelope_key_id(envelope: &[u8]) -> Option<[u8; MSE3_KEY_ID_LEN]> {
+    let min_len = MSE3_MAGIC.len() + MSE3_KEY_ID_LEN + MSE3_NONCE_LEN + 16;
+    if envelope.len() < min_len || &envelope[..MSE3_MAGIC.len()] != MSE3_MAGIC {
+        return None;
+    }
+    let mut key_id = [0u8; MSE3_KEY_ID_LEN];
+    key_id.copy_from_slice(&envelope[MSE3_MAGIC.len()..MSE3_MAGIC.len() + MSE3_KEY_ID_LEN]);
+    Some(key_id)
+}
+
+/// Encrypts a sync payload using `MSE3` (`AES-256-GCM` with session DEK, zero PBKDF2 per file).
+/// Layout: `b"MSE3" || key_id(8) || nonce(12) || ciphertext+gcmTag(16)` with AAD = `b"MSE3" || key_id(8)`.
+pub fn encrypt_sync_payload_mse3(
+    dek: &[u8; 32],
+    key_id: &[u8; MSE3_KEY_ID_LEN],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, ProfileError> {
+    use aes_gcm::aead::{Aead as GcmAead, KeyInit as GcmKeyInit, Payload};
+    use aes_gcm::{Aes256Gcm, Nonce};
+
+    let mut nonce_bytes = [0u8; MSE3_NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce_bytes);
+
+    let mut aad = [0u8; MSE3_MAGIC.len() + MSE3_KEY_ID_LEN];
+    aad[..MSE3_MAGIC.len()].copy_from_slice(MSE3_MAGIC);
+    aad[MSE3_MAGIC.len()..].copy_from_slice(key_id);
+
+    let cipher = Aes256Gcm::new(dek.into());
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| ProfileError::EncryptFailed)?;
+
+    let mut out = Vec::with_capacity(aad.len() + MSE3_NONCE_LEN + ciphertext.len());
+    out.extend_from_slice(&aad);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// Decrypts an `MSE3` envelope using the unwrapped 32-byte vault DEK, authenticating header + key_id.
+pub fn decrypt_sync_payload_mse3(dek: &[u8; 32], envelope: &[u8]) -> Result<Vec<u8>, ProfileError> {
+    use aes_gcm::aead::{Aead as GcmAead, KeyInit as GcmKeyInit, Payload};
+    use aes_gcm::{Aes256Gcm, Nonce};
+
+    let aad_len = MSE3_MAGIC.len() + MSE3_KEY_ID_LEN;
+    let header_len = aad_len + MSE3_NONCE_LEN;
+    if envelope.len() < header_len + 16 || &envelope[..MSE3_MAGIC.len()] != MSE3_MAGIC {
+        return Err(ProfileError::DecryptFailed);
+    }
+    let aad = &envelope[..aad_len];
+    let nonce = Nonce::from_slice(&envelope[aad_len..header_len]);
+    let ciphertext = &envelope[header_len..];
+
+    let cipher = Aes256Gcm::new(dek.into());
+    cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| ProfileError::DecryptFailed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,5 +661,43 @@ mod tests {
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;
         assert!(decrypt_sync_payload_mse2("android-shared-secret", &tampered).is_err());
+    }
+
+    #[test]
+    fn e2e_mse3_wrapped_dek_rotation_and_tamper_rejection() {
+        let (dek, key_id, bundle) = create_wrapped_dek("old-passphrase").unwrap();
+        assert_eq!(bundle.version, 3);
+
+        let payload = br#"{"opId":"op-mse3","type":"CHAPTER_PROGRESS"}"#;
+        let envelope = encrypt_sync_payload_mse3(&dek, &key_id, payload).unwrap();
+        assert_eq!(&envelope[..4], b"MSE3");
+        assert_eq!(mse3_envelope_key_id(&envelope), Some(key_id));
+
+        // Rotate passphrase without re-encrypting the payload envelope
+        let rotated =
+            rotate_wrapped_dek_passphrase("old-passphrase", "new-strong-passphrase", &bundle)
+                .unwrap();
+        assert_eq!(rotated.key_id_hex, bundle.key_id_hex);
+        assert_ne!(rotated.salt_hex, bundle.salt_hex);
+        assert!(unwrap_vault_dek("old-passphrase", &rotated).is_err());
+
+        let (unwrapped_dek, unwrapped_id) =
+            unwrap_vault_dek("new-strong-passphrase", &rotated).unwrap();
+        assert_eq!(unwrapped_id, key_id);
+        assert_eq!(
+            decrypt_sync_payload_mse3(&unwrapped_dek, &envelope).unwrap(),
+            payload
+        );
+
+        // Tampering key_id bytes in the header fails AAD authentication
+        let mut tampered_header = envelope.clone();
+        tampered_header[5] ^= 0xFF;
+        assert!(decrypt_sync_payload_mse3(&unwrapped_dek, &tampered_header).is_err());
+
+        // Tampering ciphertext fails GCM tag check
+        let mut tampered_body = envelope.clone();
+        let last = tampered_body.len() - 1;
+        tampered_body[last] ^= 0x01;
+        assert!(decrypt_sync_payload_mse3(&unwrapped_dek, &tampered_body).is_err());
     }
 }
