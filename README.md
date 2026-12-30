@@ -26,6 +26,8 @@ cargo test --workspace
 cargo check --target wasm32-unknown-unknown -p msync-wasm
 ```
 
+The fixtures in [`test-vectors/`](./test-vectors/README.md) are shared with the Android and web clients.
+
 ## License
 
 Copyright © 2026 **GLC Works**.
